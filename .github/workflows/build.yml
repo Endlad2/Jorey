@@ -73,9 +73,22 @@ jobs:
           export HOST_CC="$(xcrun --sdk macosx --find clang) -target arm64-apple-macos11.0 -isysroot $(xcrun --sdk macosx --show-sdk-path)"
           for target in aarch64-apple-ios aarch64-apple-ios-sim; do
             cargo build --locked --release --target "$target" --no-default-features --features ios-ffi --lib
-            nm -gU "target/$target/release/libjorey.a" > "$RUNNER_TEMP/$target.symbols"
+            archive="target/$target/release/libjorey.a"
+            # Inspect the Mach-O symbols without decoding Rust's LLVM bitcode.
+            xcrun nm --no-llvm-bc -gU "$archive" > "$RUNNER_TEMP/$target.symbols"
             grep -q ' _jorey_client_start$' "$RUNNER_TEMP/$target.symbols"
             grep -q ' _jorey_client_stop$' "$RUNNER_TEMP/$target.symbols"
+
+            sdk=iphoneos
+            triple="arm64-apple-ios${IPHONEOS_DEPLOYMENT_TARGET}"
+            if [[ "$target" == *-sim ]]; then
+              sdk=iphonesimulator
+              triple="$triple-simulator"
+            fi
+            printf '%s\n' '#include "jorey.h"' \
+              'int main(void) { jorey_client_stop(jorey_client_start(0)); return 0; }' \
+              | xcrun --sdk "$sdk" clang -target "$triple" -isysroot "$(xcrun --sdk "$sdk" --show-sdk-path)" \
+                -I include -x c - -x none "$archive" -o "$RUNNER_TEMP/$target-link-check"
           done
       - name: Package XCFramework
         run: |
