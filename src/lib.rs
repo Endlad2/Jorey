@@ -6,6 +6,8 @@ mod crypto;
 mod ffi;
 mod kcp;
 mod profile;
+#[cfg(feature = "cli")]
+mod registry;
 mod session;
 mod socks;
 mod wire;

@@ -34,6 +34,12 @@ enum Command {
         key: PathBuf,
         #[arg(long, env = "JOREY_PSK_FILE")]
         psk_file: PathBuf,
+        #[arg(long, requires_all = ["admin_token_file", "registry"])]
+        admin_listen: Option<SocketAddr>,
+        #[arg(long, requires = "admin_listen")]
+        admin_token_file: Option<PathBuf>,
+        #[arg(long, requires = "admin_listen")]
+        registry: Option<PathBuf>,
     },
     /// Start local TCP SOCKS5 and UDP KCP transports.
     Client {
@@ -53,6 +59,14 @@ enum Command {
         psk_file: PathBuf,
         #[arg(long, env = "JOREY_SEED")]
         seed: Option<String>,
+    },
+    /// Start a client from a file containing a jorey:// configuration.
+    ClientConfig {
+        file: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:1080")]
+        socks: SocketAddr,
+        #[arg(long, default_value = "127.0.0.1:1081")]
+        kcp: SocketAddr,
     },
     /// List the 30 compiled LuaJIT strategies.
     Profiles,
@@ -89,7 +103,16 @@ async fn serve(
                     }
                 };
                 if let Some(tunnel) = timeout(session::HANDSHAKE_TIMEOUT, handshake).await?? {
-                    session::upstream(tunnel).await?;
+                    if tunnel.expiry == 0 {
+                        session::upstream(tunnel).await?;
+                    } else {
+                        let now =
+                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                        let remaining =
+                            std::time::Duration::from_secs(tunnel.expiry).saturating_sub(now);
+                        anyhow::ensure!(!remaining.is_zero(), "Jorey client expired");
+                        timeout(remaining, session::upstream(tunnel)).await??;
+                    }
                 }
                 Ok::<_, anyhow::Error>(())
             };
@@ -124,6 +147,9 @@ pub async fn run_cli() -> Result<()> {
             cert,
             key,
             psk_file,
+            admin_listen,
+            admin_token_file,
+            registry,
         } => {
             let tls = ServerConfig::builder()
                 .with_no_client_auth()
@@ -132,10 +158,22 @@ pub async fn run_cli() -> Result<()> {
                     PrivateKeyDer::from_pem_file(key)?,
                 )?;
             let tls = TlsAcceptor::from(Arc::new(tls));
-            let upstream = session::Server::new(
-                client::shared_key(&std::fs::read_to_string(&psk_file)?)?,
-                profiles,
-            );
+            let secret = client::shared_key(&std::fs::read_to_string(&psk_file)?)?;
+            let admin = if let (Some(listen), Some(token), Some(path)) =
+                (admin_listen, admin_token_file, registry)
+            {
+                let token = std::fs::read_to_string(token)?;
+                let registry = crate::registry::Registry::open(path, token.trim())?;
+                Some((TcpListener::bind(listen).await?, registry))
+            } else {
+                None
+            };
+            let upstream = match admin.as_ref() {
+                Some((_, registry)) => {
+                    session::Server::with_registry(secret, profiles, registry.clone())
+                }
+                None => session::Server::new(secret, profiles),
+            };
             let wss = TcpListener::bind(wss).await.context("bind WSS listener")?;
             let https = TcpListener::bind(https)
                 .await
@@ -143,8 +181,52 @@ pub async fn run_cli() -> Result<()> {
             eprintln!("WSS {} | HTTPS {}", wss.local_addr()?, https.local_addr()?);
             tokio::try_join!(
                 serve(wss, tls.clone(), upstream.clone(), false),
-                serve(https, tls, upstream, true)
+                serve(https, tls, upstream, true),
+                async move {
+                    if let Some((listener, registry)) = admin {
+                        crate::registry::serve(listener, registry).await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }
             )?;
+        }
+        Command::ClientConfig { file, socks, kcp } => {
+            use base64::{
+                engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
+                Engine,
+            };
+            let link = std::fs::read_to_string(file)?;
+            let payload = link
+                .trim()
+                .strip_prefix("jorey://")
+                .context("expected jorey://")?;
+            anyhow::ensure!(payload.len() <= 32768, "Jorey config too large");
+            let json = URL_SAFE_NO_PAD
+                .decode(payload)
+                .or_else(|_| URL_SAFE.decode(payload))?;
+            let config: serde_json::Value = serde_json::from_slice(&json)?;
+            anyhow::ensure!(
+                config["version"].as_u64() == Some(1),
+                "unsupported Jorey config version"
+            );
+            let field = |key: &str| {
+                config[key]
+                    .as_str()
+                    .with_context(|| format!("missing {key}"))
+            };
+            let options = client::Options {
+                socks,
+                kcp,
+                wss: field("wss")?.parse()?,
+                https: field("https")?.parse()?,
+                tls_name: field("tlsName")?.to_owned(),
+                seed: field("seed")?.to_owned(),
+                key_id: config["clientId"].as_str().map(str::to_owned),
+            };
+            client::Proxy::bind(options, profiles, field("caPem")?.as_bytes(), field("psk")?)
+                .await?
+                .run()
+                .await?;
         }
         Command::Client {
             socks,
@@ -173,6 +255,7 @@ pub async fn run_cli() -> Result<()> {
                 https,
                 tls_name,
                 seed,
+                key_id: None,
             };
             let proxy = client::Proxy::bind(
                 options,

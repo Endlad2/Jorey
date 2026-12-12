@@ -51,6 +51,7 @@ pub struct Tunnel {
     writer: WriteWire,
     receive: Cipher,
     send: Cipher,
+    pub(crate) expiry: u64,
 }
 
 impl Tunnel {
@@ -73,6 +74,7 @@ impl Tunnel {
             writer,
             receive,
             send,
+            expiry: 0,
         }
     }
 
@@ -93,6 +95,7 @@ impl Tunnel {
             mut writer,
             mut receive,
             mut send,
+            ..
         } = self;
         let (mut input, mut output) = io::split(socket);
         let upload = async {
@@ -129,6 +132,7 @@ pub struct Client {
     pub name: ServerName<'static>,
     pub tls: TlsConnector,
     pub secret: Secret,
+    pub key_id: Option<[u8; 16]>,
     pub strategy: usize,
     pub profile: Profile,
 }
@@ -155,6 +159,7 @@ impl Client {
                 self.wss,
                 self.https,
                 &self.secret,
+                self.key_id,
                 self.strategy,
                 self.profile.clone(),
                 https,
@@ -178,6 +183,7 @@ async fn client_handshake(
     authority: SocketAddr,
     https_authority: SocketAddr,
     secret: &Secret,
+    key_id: Option<[u8; 16]>,
     strategy: usize,
     profile: Profile,
     https: impl std::future::Future<Output = Result<Option<Stream>>>,
@@ -200,7 +206,8 @@ async fn client_handshake(
         HELLO,
         0,
     );
-    let mut request = client.to_vec();
+    let mut request = key_id.map_or_else(Vec::new, |id| id.to_vec());
+    request.extend(client);
     request.extend(tx.seal(0, &[strategy.try_into()?])?);
     ws.send(Message::Binary(request.into())).await?;
     let mut reply = wire::ws_read(&mut ws).await?;
@@ -227,10 +234,13 @@ struct Pending {
     expires: Instant,
     profile: Profile,
     keys: Keys,
+    credential_expiry: u64,
 }
 
 pub struct Server {
     secret: Secret,
+    #[cfg(feature = "cli")]
+    registry: Option<Arc<crate::registry::Registry>>,
     profiles: Vec<Profile>,
     pending: Mutex<HashMap<[u8; 24], Pending>>,
 }
@@ -239,7 +249,23 @@ impl Server {
     pub fn new(secret: Secret, profiles: Vec<Profile>) -> Arc<Self> {
         Arc::new(Self {
             secret,
+            #[cfg(feature = "cli")]
+            registry: None,
             profiles,
+            pending: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[cfg(feature = "cli")]
+    pub fn with_registry(
+        secret: Secret,
+        profiles: Vec<Profile>,
+        registry: Arc<crate::registry::Registry>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            secret,
+            profiles,
+            registry: Some(registry),
             pending: Mutex::new(HashMap::new()),
         })
     }
@@ -263,16 +289,26 @@ impl Server {
         let server = crypto::random()?;
         ws.send(Message::Binary(server.to_vec().into())).await?;
         let mut request = wire::ws_read(&mut ws).await?;
-        ensure!(request.len() == 56, "invalid handshake size");
-        let (nonce, payload) = request.split_at_mut(32);
+        let (secret, credential_expiry) = match request.len() {
+            56 => (self.secret, 0),
+            #[cfg(feature = "cli")]
+            72 => self
+                .registry
+                .as_ref()
+                .and_then(|registry| registry.key(&request[..16]))
+                .ok_or_else(|| anyhow!("unknown or expired Jorey client"))?,
+            _ => anyhow::bail!("invalid handshake size"),
+        };
+        let offset = request.len() - 56;
+        let (nonce, payload) = request[offset..].split_at_mut(32);
         let client: Secret = (&*nonce).try_into()?;
         let mut rx = Cipher::new(
-            crypto::derive(&self.secret, b"client handshake", &server, &client),
+            crypto::derive(&secret, b"client handshake", &server, &client),
             HELLO,
             0,
         );
         let mut tx = Cipher::new(
-            crypto::derive(&self.secret, b"server handshake", &server, &client),
+            crypto::derive(&secret, b"server handshake", &server, &client),
             HELLO,
             0,
         );
@@ -285,7 +321,7 @@ impl Server {
             .get(usize::from(*index))
             .context("unknown strategy")?
             .clone();
-        let keys = Keys::new(&self.secret, &server, &client);
+        let keys = Keys::new(&secret, &server, &client);
         if profile.https {
             let token = crypto::random()?;
             {
@@ -303,6 +339,7 @@ impl Server {
                         expires: now + HANDSHAKE_TIMEOUT,
                         profile,
                         keys,
+                        credential_expiry,
                     },
                 );
             }
@@ -310,12 +347,9 @@ impl Server {
             Ok(None)
         } else {
             ws.send(Message::Binary(tx.seal(0, &[])?.into())).await?;
-            Ok(Some(Tunnel::new(
-                profile,
-                wire::websocket_parts(ws),
-                keys,
-                true,
-            )))
+            let mut tunnel = Tunnel::new(profile, wire::websocket_parts(ws), keys, true);
+            tunnel.expiry = credential_expiry;
+            Ok(Some(tunnel))
         }
     }
 
@@ -338,12 +372,9 @@ impl Server {
             "wrong HTTPS profile"
         );
         wire::http_accept(&mut stream).await?;
-        Ok(Tunnel::new(
-            profile,
-            wire::http_parts(stream),
-            session.keys,
-            true,
-        ))
+        let mut tunnel = Tunnel::new(profile, wire::http_parts(stream), session.keys, true);
+        tunnel.expiry = session.credential_expiry;
+        Ok(tunnel)
     }
 }
 
@@ -412,6 +443,7 @@ mod tests {
                 address,
                 address,
                 &secret,
+                None,
                 index,
                 profile,
                 async { Ok(Some(http_client)) },
@@ -454,6 +486,55 @@ mod tests {
         .unwrap()
         .unwrap()
         .0
+    }
+
+    #[cfg(feature = "cli")]
+    #[tokio::test]
+    async fn authenticates_the_key_issued_to_one_client() {
+        let path = std::env::temp_dir().join(format!(
+            "jorey-handshake-{}.json",
+            hex::encode(crypto::random::<16>().unwrap())
+        ));
+        let identity = [7; 16];
+        let secret = [23; 32];
+        let entry = serde_json::json!({ "psk": hex::encode(secret), "expiry": 0 });
+        std::fs::write(
+            &path,
+            serde_json::json!({ hex::encode(identity): entry }).to_string(),
+        )
+        .unwrap();
+        let registry =
+            crate::registry::Registry::open(path.clone(), "test-admin-token-24-characters")
+                .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let profiles = crate::profile::load_all().unwrap();
+        let index = 11;
+        let profile = profiles[index].clone();
+        let server = Server::with_registry([0; 32], profiles, registry);
+        let (client, remote) = tls_pair().await;
+        let address = "127.0.0.1:4141".parse().unwrap();
+        let (client, server) = tokio::try_join!(
+            client_handshake(
+                client,
+                address,
+                address,
+                &secret,
+                Some(identity),
+                index,
+                profile,
+                async { Ok(None) }
+            ),
+            server.ws(remote),
+        )
+        .unwrap();
+        let mut server = server.unwrap();
+        let send = async move {
+            let mut client = client;
+            client.write(CONNECT, b"target").await
+        };
+        let read = async move { server.read().await };
+        let ((), data) = tokio::try_join!(send, read).unwrap();
+        assert_eq!(data, (CONNECT, b"target".to_vec()));
     }
 
     #[tokio::test]

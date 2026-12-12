@@ -23,6 +23,8 @@ pub(crate) struct Options {
     pub https: SocketAddr,
     pub tls_name: String,
     pub seed: String,
+    #[cfg_attr(feature = "ios-ffi", serde(default))]
+    pub key_id: Option<String>,
 }
 
 pub(crate) fn shared_key(hex_key: &str) -> Result<crypto::Secret> {
@@ -65,6 +67,14 @@ impl Proxy {
             name: ServerName::try_from(options.tls_name)?,
             tls: TlsConnector::from(Arc::new(tls)),
             secret: shared_key(psk)?,
+            key_id: options
+                .key_id
+                .map(|value| {
+                    let mut id = [0; 16];
+                    hex::decode_to_slice(value, &mut id).context("invalid client ID")?;
+                    Ok::<_, anyhow::Error>(id)
+                })
+                .transpose()?,
             strategy,
             profile,
         };
