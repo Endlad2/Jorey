@@ -69,6 +69,8 @@ jobs:
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
       - name: Build device and simulator static libraries
         run: |
+          # LuaJIT executes its code generators on the macOS runner.
+          export HOST_CC="$(xcrun --sdk macosx --find clang) -target arm64-apple-macos11.0 -isysroot $(xcrun --sdk macosx --show-sdk-path)"
           for target in aarch64-apple-ios aarch64-apple-ios-sim; do
             cargo build --locked --release --target "$target" --no-default-features --features ios-ffi --lib
             nm -gU "target/$target/release/libjorey.a" > "$RUNNER_TEMP/$target.symbols"
