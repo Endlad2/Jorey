@@ -1,0 +1,19 @@
+# Rust and Apple build outputs
+/target/
+/dist/
+/build/
+/DerivedData/
+*.xcframework
+*.dSYM/
+
+# Local keys and certificates
+/.local/
+
+# Python bytecode and local environments
+__pycache__/
+*.py[cod]
+/.venv/
+
+# OS metadata
+.DS_Store
+Thumbs.db

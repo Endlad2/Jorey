@@ -1,0 +1,89 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            binary: jorey
+          - name: Windows x86_64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            binary: jorey.exe
+          - name: macOS Apple Silicon
+            runner: macos-15
+            target: aarch64-apple-darwin
+            binary: jorey
+          - name: macOS Intel
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: jorey
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup override set stable
+          rustup target add ${{ matrix.target }}
+      - name: Build
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin jorey
+      - name: Test
+        run: cargo test --locked --target ${{ matrix.target }}
+      - name: Smoke test local proxy
+        if: runner.os == 'Linux'
+        run: python3 tools/smoke.py --binary target/${{ matrix.target }}/release/jorey --mib 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jorey-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/${{ matrix.binary }}
+          if-no-files-found: error
+
+  ios:
+    name: iOS XCFramework
+    runs-on: macos-15
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+      TARGET_SYS: iOS
+      TARGET_T: libluajit.a
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup override set stable
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - name: Build device and simulator static libraries
+        run: |
+          for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+            cargo build --locked --release --target "$target" --no-default-features --features ios-ffi --lib
+            nm -gU "target/$target/release/libjorey.a" > "$RUNNER_TEMP/$target.symbols"
+            grep -q ' _jorey_client_start$' "$RUNNER_TEMP/$target.symbols"
+            grep -q ' _jorey_client_stop$' "$RUNNER_TEMP/$target.symbols"
+          done
+      - name: Package XCFramework
+        run: |
+          mkdir -p dist
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libjorey.a -headers include \
+            -library target/aarch64-apple-ios-sim/release/libjorey.a -headers include \
+            -output dist/Jorey.xcframework
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jorey-ios-xcframework
+          path: dist/Jorey.xcframework
+          if-no-files-found: error
