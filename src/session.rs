@@ -378,11 +378,50 @@ impl Server {
     }
 }
 
+// Keep enough of the SOCKS handshake budget for another address if one
+// family is advertised by DNS but unreachable from the server.
+async fn connect_target(host: &str, port: u16) -> Result<TcpStream> {
+    let addresses: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
+    let (preferred, fallback): (Vec<_>, Vec<_>) = addresses
+        .iter()
+        .copied()
+        .partition(|address| Some(address.is_ipv4()) == addresses.first().map(SocketAddr::is_ipv4));
+    let connect = |addresses: Vec<SocketAddr>| async move {
+        for address in addresses {
+            if let Ok(Ok(stream)) =
+                timeout(Duration::from_secs(3), TcpStream::connect(address)).await
+            {
+                return Ok(stream);
+            }
+        }
+        anyhow::bail!("target connection failed")
+    };
+    if fallback.is_empty() {
+        return connect(preferred).await;
+    }
+    let alternate = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        connect(fallback).await
+    };
+    let first = connect(preferred);
+    tokio::pin!(first, alternate);
+    tokio::select! {
+        result = &mut first => match result {
+            Ok(stream) => Ok(stream),
+            Err(_) => alternate.await,
+        },
+        result = &mut alternate => match result {
+            Ok(stream) => Ok(stream),
+            Err(_) => first.await,
+        },
+    }
+}
+
 pub async fn upstream(mut tunnel: Tunnel) -> Result<()> {
     let (kind, target) = timeout(HANDSHAKE_TIMEOUT, tunnel.read()).await??;
     ensure!(kind == CONNECT, "expected connection request");
     let (host, port) = crate::socks::decode_target(&target)?;
-    let socket = match timeout(HANDSHAKE_TIMEOUT, TcpStream::connect((host.as_str(), port))).await {
+    let socket = match timeout(HANDSHAKE_TIMEOUT, connect_target(&host, port)).await {
         Ok(Ok(socket)) => socket,
         _ => {
             tunnel.write(REJECT, &[]).await?;
